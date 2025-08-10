@@ -191,10 +191,41 @@
         return element;
     }
     
+    // Verify element exists and is visible before returning coordinates
+    async function verifyElementBeforeAction(selector) {
+        console.log(`🔍 Verifying element before action: "${selector}"`);
+        
+        // First, check if page is ready
+        if (document.readyState !== 'complete') {
+            console.log('⚠️ Page not fully loaded yet');
+            // Wait a bit for page to load
+            await sleep(1000);
+        }
+        
+        // Check for loading indicators
+        const loadingSelectors = ['.loading', '.spinner', '.loader', '[aria-busy="true"]'];
+        for (const loadSel of loadingSelectors) {
+            const loader = document.querySelector(loadSel);
+            if (loader && isVisible(loader)) {
+                console.log('⚠️ Loading indicator detected:', loadSel);
+                return { needsWait: true, reason: 'Loading indicator visible' };
+            }
+        }
+        
+        return { needsWait: false };
+    }
+    
     // Find element by various methods and return coordinates
     async function findElementCoordinates(selector) {
         let element = null;
         let strategy = '';
+        
+        // First verify if we should wait
+        const verification = await verifyElementBeforeAction(selector);
+        if (verification.needsWait) {
+            console.log('🕰️ Element search delayed:', verification.reason);
+            return null;
+        }
         
         // Strategy 1: Try as CSS selector
         try {
@@ -490,6 +521,55 @@
         return new Promise(resolve => setTimeout(resolve, ms));
     }
     
+    // Helper function to check if elements are still loading
+    function isPageStillLoading() {
+        // Check for common loading indicators
+        const loadingIndicators = [
+            '.loading', '.spinner', '.loader', 
+            '[aria-busy="true"]', '[data-loading="true"]',
+            '.skeleton', '.placeholder'
+        ];
+        
+        for (const selector of loadingIndicators) {
+            const element = document.querySelector(selector);
+            if (element && isVisible(element)) {
+                return true;
+            }
+        }
+        
+        // Check if document is still loading
+        if (document.readyState !== 'complete') {
+            return true;
+        }
+        
+        // Check for pending fetch/XHR requests (if we can detect them)
+        const images = document.querySelectorAll('img');
+        for (const img of images) {
+            if (!img.complete && img.src) {
+                return true;
+            }
+        }
+        
+        return false;
+    }
+    
+    // Smart wait that checks for dynamic content
+    async function smartWait(duration) {
+        const startTime = Date.now();
+        const maxWait = duration || 3000;
+        
+        while (Date.now() - startTime < maxWait) {
+            if (!isPageStillLoading()) {
+                // Page seems ready, wait a bit more for safety
+                await sleep(500);
+                return true;
+            }
+            await sleep(100);
+        }
+        
+        return true; // Timeout reached
+    }
+    
     // Message handler
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         handleMessage(request, sendResponse);
@@ -497,7 +577,7 @@
     });
     
     async function handleMessage(request, sendResponse) {
-        console.log('Coordinate Controller received:', request.action);
+        console.log('Coordinate Controller received:', request.action, 'with data:', request.data);
         
         try {
             switch (request.action) {
@@ -506,6 +586,11 @@
                     break;
                     
                 case 'EXECUTE_ACTION':
+                    if (!request.data) {
+                        console.error('No action data provided');
+                        sendResponse({ success: false, error: 'No action data provided' });
+                        return;
+                    }
                     const result = await executeAction(request.data);
                     sendResponse(result);
                     break;
@@ -528,9 +613,20 @@
     }
     
     async function executeAction(action) {
-        console.log('Executing:', action);
+        console.log('Executing action:', JSON.stringify(action));
         
         if (!virtualCursor) initCursor();
+        
+        // Validate action
+        if (!action || typeof action !== 'object') {
+            console.error('Invalid action object:', action);
+            return { success: false, error: 'Invalid action object' };
+        }
+        
+        if (!action.type) {
+            console.error('Action missing type:', action);
+            return { success: false, error: 'Action missing type property' };
+        }
         
         try {
             switch (action.type) {
@@ -539,14 +635,52 @@
                     return { success: true };
                     
                 case 'click':
+                    // Verify page is ready
+                    if (isPageStillLoading()) {
+                        console.log('⚠️ Page still loading, suggesting wait');
+                        return { 
+                            success: false, 
+                            error: 'Page is still loading. Please wait before clicking.',
+                            suggestion: { type: 'wait', duration: 2000 }
+                        };
+                    }
+                    
                     const coords = await findElementCoordinates(action.selector);
                     if (coords) {
                         await clickAt(coords.x, coords.y);
                         return { success: true, clicked: coords.element.tagName };
                     }
-                    return { success: false, error: 'Element not found: ' + action.selector };
+                    
+                    // Element not found - provide helpful error
+                    console.log(`❌ Element "${action.selector}" not found on page`);
+                    
+                    // Check if we should suggest scrolling
+                    const allText = document.body.innerText.toLowerCase();
+                    if (allText.includes(action.selector.toLowerCase())) {
+                        return { 
+                            success: false, 
+                            error: `Element "${action.selector}" might be below the fold. Try scrolling.`,
+                            suggestion: { type: 'scroll', direction: 'down' }
+                        };
+                    }
+                    
+                    return { 
+                        success: false, 
+                        error: `Element "${action.selector}" not visible on current page`,
+                        suggestion: { type: 'wait', duration: 2000 }
+                    };
                     
                 case 'type':
+                    // Verify page is ready
+                    if (isPageStillLoading()) {
+                        console.log('⚠️ Page still loading, cannot type yet');
+                        return { 
+                            success: false, 
+                            error: 'Page is still loading. Please wait.',
+                            suggestion: { type: 'wait', duration: 2000 }
+                        };
+                    }
+                    
                     // Smart field detection if field type is provided
                     if (action.fieldType && window.FormIntelligence) {
                         const field = window.FormIntelligence.findFieldByType(action.fieldType);
@@ -594,7 +728,32 @@
                     return { success: true };
                     
                 case 'wait':
-                    await sleep(action.duration || 2000);
+                    const waitTime = action.duration || 2000;
+                    console.log(`⏱️ Waiting ${waitTime}ms for page to update...`);
+                    
+                    // Show visual indicator
+                    const waitIndicator = document.createElement('div');
+                    waitIndicator.style.cssText = `
+                        position: fixed;
+                        top: 20px;
+                        right: 20px;
+                        background: rgba(102, 126, 234, 0.95);
+                        color: white;
+                        padding: 10px 20px;
+                        border-radius: 8px;
+                        z-index: 2147483647;
+                        font-size: 14px;
+                        font-weight: bold;
+                        box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+                    `;
+                    waitIndicator.textContent = `⏱️ Waiting ${(waitTime/1000).toFixed(1)}s...`;
+                    document.body.appendChild(waitIndicator);
+                    
+                    await sleep(waitTime);
+                    
+                    // Remove indicator
+                    waitIndicator.remove();
+                    console.log('✅ Wait completed');
                     return { success: true };
                     
                 case 'hover':
@@ -649,9 +808,16 @@
                     return { success: true, complete: true };
                 
                 default:
-                    return { success: false, error: 'Unknown action type: ' + action.type };
+                    console.error('Unknown action type:', action.type, 'in action:', JSON.stringify(action));
+                    const actionTypeStr = action.type ? String(action.type) : 'undefined';
+                    return { 
+                        success: false, 
+                        error: `Unknown action type: "${actionTypeStr}". Valid types are: navigate, click, type, press_enter, scroll, wait, hover, fill_form, analyze_form`,
+                        receivedAction: JSON.stringify(action)
+                    };
             }
         } catch (error) {
+            console.error('Error executing action:', error, 'for action:', action);
             return { success: false, error: error.message };
         }
     }

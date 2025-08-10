@@ -18,7 +18,7 @@
   ],
   
   "background": {
-    "service_worker": "smart-engine-v2.js"
+    "service_worker": "smart-engine-v3-fixed.js"
   },
   
   "action": {
@@ -32,7 +32,7 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["form-intelligence.js", "coordinate-controller.js"],
+      "js": ["form-intelligence-v2.js", "coordinate-controller.js"],
       "run_at": "document_idle",
       "all_frames": false
     }
@@ -40,7 +40,14 @@
   
   "web_accessible_resources": [
     {
-      "resources": ["coordinate-controller.js", "form-intelligence.js"],
+      "resources": [
+        "coordinate-controller.js", 
+        "form-intelligence-v2.js",
+        "memory-manager.js",
+        "reasoning-engine.js",
+        "task-planner.js",
+        "knowledge-base.js"
+      ],
       "matches": ["<all_urls>"]
     }
   ]
